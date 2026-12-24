@@ -12,6 +12,8 @@ const $ = (id) => document.getElementById(id);
 let keychain = null;      // the open vault, or null while locked
 let editingName = null;   // entry being edited, or null when adding
 let importContents = null;
+let selectedName = null; // entry open in the details pane
+let filter = "all";       // or "breached"
 let lockAt = 0;
 const breaches = new Map(); // entry name -> text to show and whether it was found
 
@@ -65,7 +67,7 @@ $("gateForm").addEventListener("submit", async (event) => {
     }
 
     $("gateSubmit").disabled = true;
-    $("gateDial").classList.add("turning");
+    $("gateSubmit").textContent = stored === null ? "Creating…" : "Unlocking…";
     try {
         const opened = stored === null
             ? await Keychain.init(password)
@@ -77,7 +79,7 @@ $("gateForm").addEventListener("submit", async (event) => {
         $("master").select();
     } finally {
         $("gateSubmit").disabled = false;
-        $("gateDial").classList.remove("turning");
+        $("gateSubmit").textContent = localStorage.getItem(STORAGE_KEY) === null ? "Create vault" : "Unlock";
     }
 });
 
@@ -105,8 +107,13 @@ function lock(message) {
     keychain = null; // drops the only reference to the keys
     editingName = null;
     importContents = null;
+    selectedName = null;
+    filter = "all";
     breaches.clear();
     $("list").replaceChildren();
+    $("detail").replaceChildren();
+    showDetailPane(false);
+    toggleMenu(false);
     $("search").value = "";
     for (const dialog of document.querySelectorAll("dialog")) dialog.close();
     for (const form of document.forms) form.reset();
@@ -132,8 +139,7 @@ function updateTimer() {
     if (!keychain) return;
     const seconds = Math.ceil((lockAt - Date.now()) / 1000);
     $("timeLeft").textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-    const spent = 1 - seconds / (lockMinutes() * 60);
-    $("timerDial").style.transform = `rotate(${-360 * spent}deg)`;
+    $("timerBar").style.transform = `scaleX(${seconds / (lockMinutes() * 60)})`;
 }
 
 setInterval(updateTimer, 1000);
@@ -174,6 +180,14 @@ async function copyPassword(password) {
     toast(`Password copied. The clipboard clears in ${CLIPBOARD_SECONDS} seconds.`);
 }
 
+// Usernames aren't secret. Copying one replaces any password we put there.
+async function copyUsername(username) {
+    await navigator.clipboard.writeText(username);
+    clipboardDirty = false;
+    clearTimeout(clipboardTimer);
+    toast("Username copied.");
+}
+
 async function clearClipboard() {
     if (!clipboardDirty) return;
     clearTimeout(clipboardTimer);
@@ -193,53 +207,155 @@ window.addEventListener("focus", () => {
 
 async function renderList() {
     const vault = keychain;
-    const names = (await vault.entries()).map((entry) => entry.name);
+    const all = (await vault.entries()).map(({ name, value }) => ({
+        name, ...parseName(name), updatedAt: JSON.parse(value).updatedAt
+    }));
     if (vault !== keychain) return; // locked while decrypting
 
+    const isBreached = ({ name }) => breaches.get(name)?.found === true;
     const query = $("search").value.trim().toLowerCase();
-    const rows = names
-        .map((name) => ({ name, ...parseName(name) }))
+    const bySite = (a, b) => a.site.localeCompare(b.site) || a.username.localeCompare(b.username);
+    const recent = $("sort").value === "recent";
+    const items = all
+        .filter((item) => filter === "all" || isBreached(item))
         .filter(({ site, username }) => `${site} ${username}`.toLowerCase().includes(query))
-        .sort((a, b) => a.site.localeCompare(b.site) || a.username.localeCompare(b.username))
-        .map(createRow);
+        .sort(recent ? (a, b) => b.updatedAt - a.updatedAt || bySite(a, b) : bySite);
 
-    $("list").replaceChildren(...rows);
-    $("empty").hidden = rows.length > 0;
-    $("empty").textContent = names.length
-        ? "No passwords match your search."
-        : "Your vault is empty. Add your first password, or import a backup.";
-    $("checkBreaches").disabled = $("export").disabled = names.length === 0;
+    $("allCount").textContent = all.length;
+    $("breachedCount").textContent = breaches.size ? all.filter(isBreached).length : "";
+    for (const button of document.querySelectorAll("[data-filter]")) {
+        button.setAttribute("aria-pressed", button.dataset.filter === filter);
+    }
+
+    const nodes = [];
+    let lastHeading = null;
+    for (const item of items) {
+        const heading = recent ? dayGroup(item.updatedAt) : null;
+        if (heading !== lastHeading) {
+            const h3 = document.createElement("h3");
+            h3.textContent = lastHeading = heading;
+            nodes.push(h3);
+        }
+        nodes.push(createItem(item));
+    }
+    $("list").replaceChildren(...nodes);
+
+    $("empty").hidden = items.length > 0;
+    $("empty").textContent = emptyMessage(all.length, query);
+    $("checkBreaches").disabled = $("export").disabled = all.length === 0;
+
+    const selected = items.find(({ name }) => name === selectedName) ?? items[0];
+    if (selected?.name !== selectedName) showDetailPane(false);
+    select(selected);
+}
+
+function emptyMessage(total, query) {
+    if (total === 0) return "Your vault is empty. Add your first password, or import a backup.";
+    if (query) return "No passwords match your search.";
+    return breaches.size
+        ? "None of your checked passwords were found in known breaches."
+        : "Nothing checked yet. Choose “Check for breaches”.";
+}
+
+function dayGroup(time) {
+    const startOfToday = new Date().setHours(0, 0, 0, 0);
+    const days = Math.ceil((startOfToday - time) / 86_400_000);
+    if (days <= 0) return "Today";
+    if (days === 1) return "Yesterday";
+    return days < 7 ? "This week" : "Earlier";
+}
+
+// A letter tile instead of the site's logo: downloading logos would tell
+// another server which sites are in the vault.
+function fillTile(tile, site) {
+    const letters = [...site.replace(/^(https?:\/\/)?(www\.)?/i, "")];
+    tile.textContent = (letters[0] ?? "?").toUpperCase();
+    const hash = letters.reduce((total, char) => (total * 31 + char.codePointAt(0)) % 9973, 0);
+    tile.dataset.color = hash % 6;
 }
 
 // textContent, never innerHTML: a site name must not be able to run as code.
-function createRow({ name, site, username }) {
-    const row = $("row").content.firstElementChild.cloneNode(true);
-    row.dataset.name = name;
-    row.querySelector(".site").textContent = site;
-    row.querySelector(".username").textContent = username;
-    row.querySelector(".password").textContent = MASK;
+function createItem(item) {
+    const node = $("itemTemplate").content.firstElementChild.cloneNode(true);
+    fillTile(node.querySelector(".tile"), item.site);
+    node.querySelector(".site").textContent = item.site;
+    node.querySelector(".username").textContent = item.username;
+    node.querySelector(".flag").hidden = !breaches.get(item.name)?.found;
+    node.dataset.name = item.name;
+    node.addEventListener("click", () => {
+        select(item);
+        showDetailPane(true);
+    });
+    return node;
+}
+
+function select(item) {
+    selectedName = item?.name ?? null;
+    for (const node of $("list").querySelectorAll(".item")) {
+        node.setAttribute("aria-current", node.dataset.name === selectedName);
+    }
+    $("detail").replaceChildren(...(item ? [createDetail(item)] : []));
+}
+
+function createDetail({ name, site, username, updatedAt }) {
+    const node = $("detailTemplate").content.firstElementChild.cloneNode(true);
+    fillTile(node.querySelector(".tile"), site);
+    for (const element of node.querySelectorAll(".site")) element.textContent = site;
+    node.querySelector(".username").textContent = username;
+    node.querySelector(".username-field").hidden = !username;
+    node.querySelector(".password").textContent = MASK;
+    node.querySelector(".changed").textContent =
+        `Last changed ${new Date(updatedAt).toLocaleDateString("en", { dateStyle: "long" })}`;
     const breach = breaches.get(name);
     if (breach) {
-        row.querySelector(".breach").textContent = breach.text;
-        row.querySelector(".breach").classList.toggle("found", breach.found);
+        const element = node.querySelector(".breach");
+        element.hidden = false;
+        element.textContent = breach.text;
+        element.classList.toggle("found", breach.found);
     }
-    for (const button of row.querySelectorAll("button")) {
-        button.setAttribute("aria-label", `${button.textContent} ${site} ${username}`.trim());
-    }
-    return row;
+    return node;
+}
+
+// On phones the list and the details take turns filling the screen.
+function showDetailPane(show) {
+    $("vault").classList.toggle("showing-detail", show);
+}
+
+function toggleMenu(open) {
+    $("sidebar").classList.toggle("open", open);
+    $("menu").setAttribute("aria-expanded", open);
+}
+$("menu").addEventListener("click", () => toggleMenu(!$("sidebar").classList.contains("open")));
+document.addEventListener("click", (event) => {
+    const keepOpen = event.target.closest("#menu, .timer");
+    if (!keepOpen) toggleMenu(false);
+});
+
+for (const button of document.querySelectorAll("[data-filter]")) {
+    button.addEventListener("click", () => {
+        filter = button.dataset.filter;
+        renderList();
+    });
 }
 
 const getPassword = async (vault, name) => JSON.parse(await vault.get(name)).password;
 
-$("list").addEventListener("click", async (event) => {
+$("detail").addEventListener("click", async (event) => {
     const button = event.target.closest("button");
     if (!button) return;
-    const row = button.closest("li");
-    const name = row.dataset.name;
+    const name = selectedName;
     const { site, username } = parseName(name);
     const vault = keychain;
+    const blocked = () => toast("The browser blocked clipboard access.");
 
-    if (button.dataset.action === "remove") {
+    switch (button.dataset.action) {
+    case "back":
+        showDetailPane(false);
+        return;
+    case "copy-username":
+        await copyUsername(username).catch(blocked);
+        return;
+    case "remove":
         if (!confirm(`Delete the password for ${site}?`)) return;
         if (vault !== keychain) return;
         await vault.remove(name);
@@ -248,20 +364,24 @@ $("list").addEventListener("click", async (event) => {
     }
 
     const password = await getPassword(vault, name);
-    if (vault !== keychain) return;
+    if (vault !== keychain || name !== selectedName) return;
 
-    if (button.dataset.action === "copy") {
-        await copyPassword(password).catch(() => toast("The browser blocked clipboard access."));
-    } else if (button.dataset.action === "reveal") {
-        const show = button.textContent === "Show";
-        row.querySelector(".password").textContent = show ? password : MASK;
-        button.textContent = show ? "Hide" : "Show";
-        button.setAttribute("aria-label", `${button.textContent} ${site} ${username}`.trim());
-    } else {
+    switch (button.dataset.action) {
+    case "copy":
+        await copyPassword(password).catch(blocked);
+        break;
+    case "reveal": {
+        const show = button.getAttribute("aria-pressed") === "false";
+        $("detail").querySelector(".password").textContent = show ? password : MASK;
+        button.setAttribute("aria-pressed", show);
+        break;
+    }
+    case "edit":
         openEntryDialog(name, password);
     }
 });
 $("search").addEventListener("input", renderList);
+$("sort").addEventListener("change", renderList);
 
 async function saveAndRender(vault, changedName, message) {
     breaches.delete(changedName);
@@ -314,6 +434,7 @@ $("entryForm").addEventListener("submit", async (event) => {
     await vault.set(name, value);
     if (oldName !== null && oldName !== name) await vault.remove(oldName);
     $("entryDialog").close();
+    selectedName = name;
     await saveAndRender(vault, name, `Password for ${site} saved.`);
 });
 
@@ -329,7 +450,7 @@ $("checkBreaches").addEventListener("click", async () => {
     const vault = keychain;
     const button = $("checkBreaches");
     button.disabled = true;
-    button.textContent = "Checking…";
+    $("checkLabel").textContent = "Checking…";
     let found = 0;
     let failed = 0;
     for (const { name, value } of await vault.entries()) {
@@ -346,7 +467,7 @@ $("checkBreaches").addEventListener("click", async () => {
             breaches.delete(name);
         }
     }
-    button.textContent = "Check for breaches";
+    $("checkLabel").textContent = "Check for breaches";
     button.disabled = false;
     if (vault !== keychain) return;
     await renderList();

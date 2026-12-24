@@ -2,7 +2,7 @@
 
 A password manager that runs entirely in the browser. Your master password, your stored passwords and even the encrypted vault never reach the server.
 
-![The open vault, with one password flagged as breached](docs/vault.png)
+![The open vault: a sidebar, the password list, and a password flagged as breached](docs/vault.png)
 
 ## Features
 
