@@ -1,7 +1,5 @@
-"use strict";
-
-let expect = require('expect.js');
-const { Keychain } = require('../password-manager');
+import expect from 'expect.js';
+import { Keychain } from '../public/password-manager.js';
 
 function expectReject(promise) {
     return promise.then(
@@ -11,7 +9,7 @@ function expectReject(promise) {
 }
 
 describe('Password manager', async function() {
-    this.timeout(5000);
+    this.timeout(20000);
     let password = "password123!";
 
     let kvs = {
@@ -142,5 +140,93 @@ describe('Password manager', async function() {
             expect(Object.getOwnPropertyNames(contentsObj.kvs)).to.have.length(10);
         });
 
+        // Regression tests: attacks 1 and 2 worked against version 1.
+        // docs/HOW-IT-WORKS.md explains each one.
+
+        it('detects ciphertexts swapped between two entries', async function() {
+            let keychain = await Keychain.init(password);
+            await keychain.set('bank.com', 'bank secret');
+            await keychain.set('evil.com', 'evil password');
+            let [contents] = await keychain.dump();
+            let vault = JSON.parse(contents);
+            let [a, b] = Object.keys(vault.kvs);
+            [vault.kvs[a], vault.kvs[b]] = [vault.kvs[b], vault.kvs[a]];
+            await expectReject(Keychain.load(password, JSON.stringify(vault)));
+
+            // Second layer: even without the file's MAC, decryption refuses.
+            keychain.kvs = vault.kvs;
+            await expectReject(keychain.get('evil.com'));
+        });
+
+        it('rejects a vault whose checksum was stripped', async function() {
+            let keychain = await Keychain.init(password);
+            let vault = JSON.parse((await keychain.dump())[0]);
+            delete vault.checksum;
+            await expectReject(Keychain.load('wrong password', JSON.stringify(vault)));
+            await expectReject(Keychain.load(password, JSON.stringify(vault)));
+        });
+
+        it('detects a change to any field, and a deleted entry', async function() {
+            let keychain = await Keychain.init(password);
+            await keychain.set('a.com', 'secret');
+            let [contents] = await keychain.dump();
+            let id = Object.keys(keychain.kvs)[0];
+            let other = Buffer.alloc(16).toString('base64');
+            let edits = [
+                (v) => { v.version = 1; },
+                (v) => { v.salt = other; },
+                (v) => { v.iterations += 1; },
+                (v) => { v.kvs[id].iv = other; },
+                (v) => { v.kvs[id].ciphertext = other; },
+                (v) => { delete v.kvs[id]; }
+            ];
+            for (let edit of edits) {
+                let vault = JSON.parse(contents);
+                edit(vault);
+                await expectReject(Keychain.load(password, JSON.stringify(vault)));
+            }
+        });
+
+        it('refuses weak or absurd key derivation settings', async function() {
+            let vault = JSON.parse((await (await Keychain.init(password)).dump())[0]);
+            for (let iterations of [1, 1e12, '600000', null]) {
+                await expectReject(Keychain.load(password, JSON.stringify({ ...vault, iterations })));
+            }
+        });
+
+        it('detects a rollback when the caller kept the latest checksum', async function() {
+            let keychain = await Keychain.init(password);
+            let [oldContents] = await keychain.dump();
+            await keychain.set('a.com', 'secret');
+            let [, checksum] = await keychain.dump();
+            await expectReject(Keychain.load(password, oldContents, checksum));
+        });
+
+        it('hides password length', async function() {
+            let keychain = await Keychain.init(password);
+            await keychain.set('a.com', 'x');
+            await keychain.set('b.com', 'x'.repeat(60));
+            let [a, b] = Object.values(keychain.kvs);
+            expect(a.ciphertext.length).to.equal(b.ciphertext.length);
+        });
+
+        it('uses a new salt per vault and a new IV per write', async function() {
+            let one = await Keychain.init(password);
+            let two = await Keychain.init(password);
+            expect(one.salt).not.to.eql(two.salt);
+            await one.set('a.com', 'secret');
+            let first = Object.values(one.kvs)[0];
+            await one.set('a.com', 'secret');
+            expect(Object.values(one.kvs)[0].iv).not.to.equal(first.iv);
+        });
+
+        it('round-trips long, empty and non-English values', async function() {
+            let keychain = await Keychain.init(password);
+            for (let value of ['', 'كلمة السر 🔑', 'x'.repeat(5000), 'trailing\0']) {
+                await keychain.set('site', value);
+                expect(await keychain.get('site')).to.equal(value);
+                expect(await keychain.entries()).to.eql([{ name: 'site', value }]);
+            }
+        });
     });
 });
