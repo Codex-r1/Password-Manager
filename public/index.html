@@ -2,30 +2,127 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<!-- Only our own files may run, and the only outside host we may contact is the breach checker. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src https://api.pwnedpasswords.com; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Password Manager</title>
+<link rel="icon" href="icon.svg">
 <link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
 </head>
 <body>
-  <div class="container">
-    <header>
-      <h1>Password Manager</h1>
-    </header>
 
-    <main>
-      <form id="passwordForm">
-        <input type="text" id="domain" placeholder="example.com" required>
-        <input type="password" id="password" placeholder="Password" required>
-        <div class="buttons">
-          <button type="button" id="setBtn">Set Password</button>
-          <button type="button" id="getBtn">Get Password</button>
-          <button type="button" id="removeBtn">Remove Password</button>
-        </div>
-      </form>
+<svg hidden>
+  <symbol id="dial" viewBox="-50 -50 100 100">
+    <circle r="48" class="dial-rim"/>
+    <circle r="37" class="dial-ticks" pathLength="60"/>
+    <circle r="22" class="dial-knob"/>
+    <path d="M0-46V-26" class="dial-mark"/>
+  </symbol>
+</svg>
 
-      <div id="feedback"></div>
-    </main>
+<!-- Create or unlock a vault -->
+<main id="gate" class="gate" hidden>
+  <div class="door">
+    <svg class="dial" id="gateDial" aria-hidden="true"><use href="#dial"/></svg>
   </div>
-  <script src="main.js"></script>
+  <div class="gate-panel">
+    <h1 id="gateTitle"></h1>
+    <p id="gateIntro"></p>
+    <form id="gateForm">
+      <label for="master">Master password</label>
+      <input type="password" id="master" autocomplete="off" required>
+      <div id="confirmField">
+        <label for="masterConfirm">Repeat master password</label>
+        <input type="password" id="masterConfirm" autocomplete="off">
+      </div>
+      <p id="gateError" class="error" role="alert"></p>
+      <button class="primary" id="gateSubmit"></button>
+    </form>
+    <button class="link" id="gateImport" type="button">Restore from a backup file</button>
+    <button class="link" id="gateDelete" type="button">Forgot it? Delete this vault</button>
+  </div>
+</main>
+
+<!-- The open vault -->
+<div id="vault" hidden>
+  <header class="topbar">
+    <h1>Password Manager</h1>
+    <div class="timer">
+      <svg class="dial" id="timerDial" aria-hidden="true"><use href="#dial"/></svg>
+      <label for="lockAfter">Locks in <span id="timeLeft"></span></label>
+      <select id="lockAfter" aria-label="Lock after this long without activity">
+        <option value="1">after 1 min</option>
+        <option value="5">after 5 min</option>
+        <option value="15">after 15 min</option>
+      </select>
+    </div>
+    <button id="lockNow" type="button">Lock now</button>
+  </header>
+
+  <main class="content">
+    <div class="toolbar">
+      <input type="search" id="search" placeholder="Search" aria-label="Search sites and usernames">
+      <button class="primary" id="add" type="button">Add password</button>
+    </div>
+    <ul id="list"></ul>
+    <p id="empty" class="empty"></p>
+    <footer class="actions">
+      <button id="checkBreaches" type="button">Check for breaches</button>
+      <button id="export" type="button">Export backup</button>
+      <button id="import" type="button">Import backup</button>
+      <p>Backups are encrypted with your master password. Breach checks send only the first 5 characters of each password’s hash.</p>
+    </footer>
+  </main>
+</div>
+
+<template id="row">
+  <li>
+    <div class="who"><strong class="site"></strong><span class="username"></span></div>
+    <div class="secret"><code class="password"></code><span class="breach"></span></div>
+    <div class="row-actions">
+      <button type="button" data-action="copy">Copy</button>
+      <button type="button" data-action="reveal">Show</button>
+      <button type="button" data-action="edit">Edit</button>
+      <button type="button" data-action="remove">Delete</button>
+    </div>
+  </li>
+</template>
+
+<dialog id="entryDialog" aria-labelledby="entryTitle">
+  <form id="entryForm">
+    <h2 id="entryTitle"></h2>
+    <label for="site">Site</label>
+    <input id="site" autocomplete="off" placeholder="example.com" required>
+    <label for="username">Username or email</label>
+    <input id="username" autocomplete="off">
+    <label for="password">Password</label>
+    <input type="password" id="password" class="mono" autocomplete="new-password" required>
+    <label class="check"><input type="checkbox" id="showPassword"> Show password</label>
+    <p id="entryError" class="error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" data-close>Cancel</button>
+      <button class="primary">Save password</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="importDialog" aria-labelledby="importTitle">
+  <form id="importForm">
+    <h2 id="importTitle">Open backup</h2>
+    <p>Enter the master password this backup was made with.</p>
+    <label for="importPassword">Backup’s master password</label>
+    <input type="password" id="importPassword" autocomplete="off" required>
+    <p id="importError" class="error" role="alert"></p>
+    <div class="dialog-actions">
+      <button type="button" data-close>Cancel</button>
+      <button class="primary">Import backup</button>
+    </div>
+  </form>
+</dialog>
+
+<input type="file" id="importFile" accept=".json,application/json" hidden>
+<p id="toast" role="status"></p>
 </body>
 </html>
